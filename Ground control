@@ -1,0 +1,411 @@
+import sys
+import socket
+import time
+from collections import deque
+
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
+                               QHBoxLayout, QPushButton, QLabel, QLineEdit, QGridLayout,
+                               QComboBox, QGroupBox, QMessageBox, QSplitter, QFileDialog)
+from PySide6.QtCore import QTimer, Qt
+
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+from matplotlib.figure import Figure
+
+import pandas as pd
+
+ESP32_IP = "192.168.4.1"
+ESP32_PORT = 4210        # cổng gửi lệnh điều khiển (PC -> ESP32)
+LOCAL_PORT = 4210        # cổng lắng nghe phản hồi lệnh
+TELEMETRY_LOCAL_PORT = 4211  # cổng nhận telemetry từ ESP32
+
+PID_NAMES = [
+    "POSX", "POSY", "ALT",
+    "ROLL_ANGLE", "ROLL_RATE",
+    "PITCH_ANGLE", "PITCH_RATE",
+    "YAW_ANGLE", "YAW_RATE",
+]
+
+TELEMETRY_FIELDS = [
+    "millis", "armed", "pos_x", "pos_y", "altitude",
+    "roll", "pitch", "rate_roll", "rate_pitch", "throttle",
+    "yaw", "rate_yaw",
+]
+
+MAX_TRAIL_POINTS = 500  # giới hạn số điểm vẽ quỹ đạo
+
+
+def parse_telemetry(raw_text: str):
+    """Parse 1 dòng CSV telemetry thành dict. Trả về None nếu không đúng định dạng."""
+    parts = raw_text.strip().split(",")
+    if len(parts) != len(TELEMETRY_FIELDS):
+        return None
+    try:
+        values = [float(p) for p in parts]
+    except ValueError:
+        return None
+    return dict(zip(TELEMETRY_FIELDS, values))
+
+
+class DroneDashboard(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("ESP32 Drone Ground Control Station — Dashboard")
+        self.resize(1100, 720)
+
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("", LOCAL_PORT))
+        self.sock.setblocking(False)
+
+        self.telemetry_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.telemetry_sock.bind(("", TELEMETRY_LOCAL_PORT))
+        self.telemetry_sock.setblocking(False)
+
+        self.trail_x = deque(maxlen=MAX_TRAIL_POINTS)
+        self.trail_y = deque(maxlen=MAX_TRAIL_POINTS)
+
+        # Lịch sử telemetry phục vụ xuất Excel
+        self.telemetry_history = []
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_layout = QHBoxLayout(central)
+
+        splitter = QSplitter(Qt.Horizontal)
+        root_layout.addWidget(splitter)
+
+        splitter.addWidget(self._build_left_panel())
+        splitter.addWidget(self._build_right_panel())
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.receive_udp_data)
+        self.timer.start(50)
+
+        self.keepalive_timer = QTimer(self)
+        self.keepalive_timer.timeout.connect(self._send_keepalive_setpoint)
+        self.keepalive_timer.start(200)
+
+    def _send_keepalive_setpoint(self):
+        if not hasattr(self, "_has_sent_once") or not self._has_sent_once:
+            return
+        try:
+            x = float(self.input_x.text())
+            y = float(self.input_y.text())
+            alt = float(self.input_alt.text())
+            self._send_raw(f"{x},{y},{alt}")
+        except ValueError:
+            pass
+
+    # ==================== PANEL TRÁI: điều khiển ====================
+
+    def _build_left_panel(self):
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        panel.setFixedWidth(360)
+
+        # ---- Trạng thái kết nối ----
+        self.label_conn = QLabel("Đang chờ gói telemetry đầu tiên...")
+        self.label_conn.setWordWrap(True)
+        self.label_conn.setStyleSheet("font-size: 12px; color: #666; padding: 6px; background: #f0f0f0;")
+        layout.addWidget(self.label_conn)
+
+        # ---- Setpoint vị trí ----
+        coord_layout = QGridLayout()
+        self.input_x = QLineEdit("0.0")
+        self.input_y = QLineEdit("0.0")
+        self.input_alt = QLineEdit("1.0")
+        coord_layout.addWidget(QLabel("Target X (m):"), 0, 0)
+        coord_layout.addWidget(self.input_x, 0, 1)
+        coord_layout.addWidget(QLabel("Target Y (m):"), 1, 0)
+        coord_layout.addWidget(self.input_y, 1, 1)
+        coord_layout.addWidget(QLabel("Altitude (m):"), 2, 0)
+        coord_layout.addWidget(self.input_alt, 2, 1)
+        layout.addLayout(coord_layout)
+
+        self.btn_send_target = QPushButton("Gửi Tọa Độ Mục Tiêu")
+        self.btn_send_target.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 8px;")
+        self.btn_send_target.clicked.connect(self.send_target_coordinates)
+        layout.addWidget(self.btn_send_target)
+
+        # ---- Điều khiển hướng nhanh ----
+        layout.addWidget(QLabel("<b>Điều khiển hướng nhanh:</b>"))
+        grid_control = QGridLayout()
+        self.btn_forward = QPushButton("Tiến (X+)")
+        self.btn_backward = QPushButton("Lùi (X-)")
+        self.btn_left = QPushButton("Trái (Y-)")
+        self.btn_right = QPushButton("Phải (Y+)")
+        self.btn_stop = QPushButton("DỪNG / GIỮ VỊ TRÍ")
+        self.btn_stop.setStyleSheet("background-color: #f44336; color: white; font-weight: bold;")
+        grid_control.addWidget(self.btn_forward, 0, 1)
+        grid_control.addWidget(self.btn_left, 1, 0)
+        grid_control.addWidget(self.btn_stop, 1, 1)
+        grid_control.addWidget(self.btn_right, 1, 2)
+        grid_control.addWidget(self.btn_backward, 2, 1)
+        layout.addLayout(grid_control)
+        self.btn_forward.clicked.connect(lambda: self.send_command(1.0, 0.0))
+        self.btn_backward.clicked.connect(lambda: self.send_command(-1.0, 0.0))
+        self.btn_left.clicked.connect(lambda: self.send_command(0.0, -1.0))
+        self.btn_right.clicked.connect(lambda: self.send_command(0.0, 1.0))
+        self.btn_stop.clicked.connect(lambda: self.send_command(0.0, 0.0))
+
+        # ---- Arm / Disarm ----
+        arm_layout = QHBoxLayout()
+        self.btn_arm = QPushButton("ARM")
+        self.btn_arm.setStyleSheet("background-color: #FF9800; color: white; font-weight: bold; padding: 8px;")
+        self.btn_arm.clicked.connect(self.send_arm)
+        self.btn_disarm = QPushButton("DISARM (khẩn cấp)")
+        self.btn_disarm.setStyleSheet("background-color: #B71C1C; color: white; font-weight: bold; padding: 8px;")
+        self.btn_disarm.clicked.connect(self.send_disarm)
+        arm_layout.addWidget(self.btn_arm)
+        arm_layout.addWidget(self.btn_disarm)
+        layout.addLayout(arm_layout)
+
+        # ---- Hiệu chỉnh la bàn ----
+        compass_group = QGroupBox("Hiệu chỉnh la bàn")
+        compass_layout = QVBoxLayout()
+        note = QLabel("Chỉ bấm khi ĐÃ DISARM. Xoay drone tay đủ 360° trong 15 giây tới.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #555; font-size: 11px;")
+        self.btn_cal_compass = QPushButton("Bắt đầu hiệu chỉnh (CAL_COMPASS)")
+        self.btn_cal_compass.setStyleSheet("background-color: #3F51B5; color: white; font-weight: bold; padding: 6px;")
+        self.btn_cal_compass.clicked.connect(self.send_calibrate_compass)
+        compass_layout.addWidget(note)
+        compass_layout.addWidget(self.btn_cal_compass)
+        compass_group.setLayout(compass_layout)
+        layout.addWidget(compass_group)
+
+        # ---- Tune PID ----
+        pid_group = QGroupBox("Chỉnh PID trực tiếp (không lưu flash)")
+        pid_layout = QVBoxLayout()
+        pid_row = QGridLayout()
+        self.combo_pid_name = QComboBox()
+        self.combo_pid_name.addItems(PID_NAMES)
+        self.input_kp = QLineEdit("0.0")
+        self.input_ki = QLineEdit("0.0")
+        self.input_kd = QLineEdit("0.0")
+        pid_row.addWidget(QLabel("Bộ PID:"), 0, 0)
+        pid_row.addWidget(self.combo_pid_name, 0, 1, 1, 3)
+        pid_row.addWidget(QLabel("Kp:"), 1, 0)
+        pid_row.addWidget(self.input_kp, 1, 1)
+        pid_row.addWidget(QLabel("Ki:"), 2, 0)
+        pid_row.addWidget(self.input_ki, 2, 1)
+        pid_row.addWidget(QLabel("Kd:"), 3, 0)
+        pid_row.addWidget(self.input_kd, 3, 1)
+        pid_layout.addLayout(pid_row)
+        self.btn_send_pid = QPushButton("Gửi hệ số PID")
+        self.btn_send_pid.setStyleSheet("background-color: #009688; color: white; font-weight: bold; padding: 6px;")
+        self.btn_send_pid.clicked.connect(self.send_set_pid)
+        pid_layout.addWidget(self.btn_send_pid)
+        pid_group.setLayout(pid_layout)
+        layout.addWidget(pid_group)
+
+        layout.addStretch(1)
+        return panel
+
+    # ==================== PANEL PHẢI: trạng thái + đồ thị ====================
+
+    def _build_right_panel(self):
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+
+        # ---- Ô trạng thái dạng lưới ----
+        status_group = QGroupBox("Trạng thái Drone (thời gian thực)")
+        status_grid = QGridLayout()
+
+        self.status_labels = {}
+        status_fields = [
+            ("armed", "ARMED"), ("pos_x", "Vị trí X (m)"), ("pos_y", "Vị trí Y (m)"),
+            ("altitude", "Độ cao (m)"), ("roll", "Roll (°)"), ("pitch", "Pitch (°)"),
+            ("yaw", "Yaw (°)"), ("throttle", "Throttle (µs)"), ("rate_yaw", "Tốc độ Yaw (°/s)"),
+        ]
+        for i, (key, label) in enumerate(status_fields):
+            row, col = divmod(i, 3)
+            box = QLabel(f"{label}\n—")
+            box.setAlignment(Qt.AlignCenter)
+            box.setStyleSheet(
+                "background: #263238; color: #ECEFF1; border-radius: 6px; "
+                "padding: 10px; font-size: 13px; font-weight: bold;"
+            )
+            status_grid.addWidget(box, row, col)
+            self.status_labels[key] = box
+
+        status_group.setLayout(status_grid)
+        layout.addWidget(status_group)
+
+        # ---- Đồ thị quỹ đạo ----
+        self.figure = Figure(figsize=(5, 5))
+        self.canvas = FigureCanvas(self.figure)
+        self.ax = self.figure.add_subplot(111)
+        self.ax.set_xlabel("X (m)")
+        self.ax.set_ylabel("Y (m)")
+        self.ax.set_title("Quỹ đạo vị trí (trực tiếp)")
+        self.ax.grid(True, alpha=0.3)
+        self.ax.set_aspect("equal", adjustable="box")
+        (self.trail_line,) = self.ax.plot([], [], color="steelblue", linewidth=1.2)
+        (self.current_point,) = self.ax.plot([], [], "o", color="red", markersize=8)
+        layout.addWidget(self.canvas)
+
+        btn_clear_trail = QPushButton("Xóa quỹ đạo trên đồ thị")
+        btn_clear_trail.clicked.connect(self.clear_trail)
+        layout.addWidget(btn_clear_trail)
+
+        self.btn_export_excel = QPushButton("Xuất dữ liệu ra Excel (.xlsx)")
+        self.btn_export_excel.setStyleSheet("background-color: #2E7D32; color: white; font-weight: bold; padding: 8px;")
+        self.btn_export_excel.clicked.connect(self.export_to_excel)
+        layout.addWidget(self.btn_export_excel)
+
+        self.label_export_status = QLabel("")
+        self.label_export_status.setStyleSheet("color: #555; font-size: 11px;")
+        layout.addWidget(self.label_export_status)
+
+        return panel
+
+    # ==================== Gửi lệnh ====================
+
+    def _send_raw(self, message: str):
+        self._has_sent_once = True
+        try:
+            self.sock.sendto(message.encode('utf-8'), (ESP32_IP, ESP32_PORT))
+        except OSError as e:
+            QMessageBox.warning(self, "Lỗi gửi UDP", f"Không gửi được gói tin: {e}")
+
+    def send_target_coordinates(self):
+        try:
+            x = float(self.input_x.text())
+            y = float(self.input_y.text())
+            alt = float(self.input_alt.text())
+        except ValueError:
+            QMessageBox.warning(self, "Lỗi nhập liệu", "Vui lòng nhập số hợp lệ cho X/Y/Altitude!")
+            return
+        self._send_raw(f"{x},{y},{alt}")
+
+    def send_command(self, x, y):
+        try:
+            alt = float(self.input_alt.text())
+        except ValueError:
+            alt = 1.0
+        self.input_x.setText(str(x))
+        self.input_y.setText(str(y))
+        self._send_raw(f"{x},{y},{alt}")
+
+    def send_arm(self):
+        reply = QMessageBox.question(
+            self, "Xác nhận ARM",
+            "Xác nhận cho phép động cơ quay?\nĐảm bảo đã gắn prop guard / khu vực an toàn.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if reply == QMessageBox.Yes:
+            self._send_raw("ARM")
+
+    def send_disarm(self):
+        self._send_raw("DISARM")
+
+    def send_calibrate_compass(self):
+        reply = QMessageBox.question(
+            self, "Xác nhận hiệu chỉnh la bàn",
+            "Đảm bảo đã DISARM. Sau khi bấm Yes, xoay drone bằng tay đủ 360° trong 15 giây tới.\nTiếp tục?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if reply == QMessageBox.Yes:
+            self._send_raw("CAL_COMPASS")
+
+    def send_set_pid(self):
+        try:
+            kp = float(self.input_kp.text())
+            ki = float(self.input_ki.text())
+            kd = float(self.input_kd.text())
+        except ValueError:
+            QMessageBox.warning(self, "Lỗi nhập liệu", "Kp/Ki/Kd phải là số hợp lệ!")
+            return
+        name = self.combo_pid_name.currentText()
+        self._send_raw(f"SET_PID,{name},{kp},{ki},{kd}")
+
+    def clear_trail(self):
+        self.trail_x.clear()
+        self.trail_y.clear()
+        self._redraw_plot()
+
+    # ==================== Nhận + hiển thị telemetry ====================
+
+    def receive_udp_data(self):
+        try:
+            data, addr = self.telemetry_sock.recvfrom(1024)
+        except BlockingIOError:
+            return
+
+        text = data.decode('utf-8', errors='replace')
+        telemetry = parse_telemetry(text)
+
+        if telemetry is None:
+            self.label_conn.setText(f"Nhận gói không xác định: {text}")
+            return
+
+        # Lưu lịch sử phục vụ xuất file Excel
+        self.telemetry_history.append(telemetry)
+
+        self.label_conn.setText(f"Kết nối OK — gói telemetry mới nhất lúc millis={int(telemetry['millis'])}")
+        self._update_status_labels(telemetry)
+        self._update_trail(telemetry)
+
+    def _update_status_labels(self, t: dict):
+        armed = bool(t["armed"])
+        self.status_labels["armed"].setText(f"ARMED\n{'CÓ' if armed else 'KHÔNG'}")
+        self.status_labels["armed"].setStyleSheet(
+            "background: %s; color: white; border-radius: 6px; padding: 10px; font-size: 13px; font-weight: bold;"
+            % ("#D32F2F" if armed else "#455A64")
+        )
+        self.status_labels["pos_x"].setText(f"Vị trí X (m)\n{t['pos_x']:.3f}")
+        self.status_labels["pos_y"].setText(f"Vị trí Y (m)\n{t['pos_y']:.3f}")
+        self.status_labels["altitude"].setText(f"Độ cao (m)\n{t['altitude']:.3f}")
+        self.status_labels["roll"].setText(f"Roll (°)\n{t['roll']:.2f}")
+        self.status_labels["pitch"].setText(f"Pitch (°)\n{t['pitch']:.2f}")
+        self.status_labels["yaw"].setText(f"Yaw (°)\n{t['yaw']:.1f}")
+        self.status_labels["throttle"].setText(f"Throttle (µs)\n{t['throttle']:.0f}")
+        self.status_labels["rate_yaw"].setText(f"Tốc độ Yaw (°/s)\n{t['rate_yaw']:.2f}")
+
+    def _update_trail(self, t: dict):
+        self.trail_x.append(t["pos_x"])
+        self.trail_y.append(t["pos_y"])
+        self._redraw_plot()
+
+    def _redraw_plot(self):
+        xs = list(self.trail_x)
+        ys = list(self.trail_y)
+        self.trail_line.set_data(xs, ys)
+        if xs:
+            self.current_point.set_data([xs[-1]], [ys[-1]])
+            margin = 0.3
+            self.ax.set_xlim(min(xs) - margin, max(xs) + margin)
+            self.ax.set_ylim(min(ys) - margin, max(ys) + margin)
+        else:
+            self.current_point.set_data([], [])
+        self.canvas.draw_idle()
+
+    # ==================== Xuất dữ liệu Excel ====================
+
+    def export_to_excel(self):
+        if not self.telemetry_history:
+            QMessageBox.information(self, "Thông báo", "Chưa có dữ liệu telemetry để xuất!")
+            return
+
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Lưu file Excel", "telemetry_data.xlsx", "Excel Files (*.xlsx)"
+        )
+        if not file_path:
+            return
+
+        try:
+            df = pd.DataFrame(self.telemetry_history)
+            df.to_excel(file_path, index=False)
+            self.label_export_status.setText(f"Đã xuất {len(df)} dòng dữ liệu ra file thành công!")
+            QMessageBox.information(self, "Thành công", f"Đã xuất dữ liệu ra:\n{file_path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi xuất file", f"Không thể lưu file Excel: {e}")
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = DroneDashboard()
+    window.show()
+    sys.exit(app.exec())
